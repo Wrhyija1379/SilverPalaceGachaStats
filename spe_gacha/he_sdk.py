@@ -21,6 +21,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 
 import requests
 from cryptography.hazmat.primitives import hashes, padding, serialization
@@ -390,8 +391,10 @@ def _sdk_authorize(session: LocalSession) -> str:
     try:
         r = requests.post(SDK_BASE_URL + "api/v3/passport/authorize", headers=headers,
                           data=base64.b64encode(nonce + ct).decode(), timeout=20)
-    except requests.RequestException as exc:
-        raise SessionError("无法连接 HeSDK 登录服务，请检查网络") from exc
+    except requests.Timeout:
+        raise SessionError("登录服务请求超时") from None
+    except requests.RequestException:
+        raise SessionError("无法连接 HeSDK 登录服务，请检查网络") from None
     try:
         j = r.json()
     except Exception as exc:  # noqa: BLE001
@@ -422,8 +425,10 @@ def _get_pool_token(session: LocalSession, ticket: str, pool_id: str) -> str:
     url = "https://%s/gacha/redirect?%s&sign=%s" % (GACHA_HOST, formatted, sign)
     try:
         r = requests.get(url, timeout=30)
-    except requests.RequestException as exc:
-        raise SessionError("无法连接破幕记录服务（gacha redirect）") from exc
+    except requests.Timeout:
+        raise SessionError("卡池连接请求超时") from None
+    except requests.RequestException:
+        raise SessionError("无法连接破幕记录服务（gacha redirect）") from None
     if r.headers.get("content-type", "").startswith("application/json"):
         try:
             j = r.json()
@@ -438,18 +443,49 @@ def _get_pool_token(session: LocalSession, ticket: str, pool_id: str) -> str:
 
 def _fetch_page(token: str, page: int, cursor: str = "") -> dict:
     url = "https://%s%s" % (GACHA_HOST, GACHA_LIST_PATH)
-    params = {"page": str(page), "cursor": cursor, "t": str(int(time.time() * 1000))}
-    try:
-        r = requests.get(url, params=params, headers={"Authorization": "Bearer " + token}, timeout=30)
-    except requests.RequestException as exc:
-        raise SessionError("拉取破幕记录失败，请检查网络") from exc
-    try:
-        j = r.json()
-    except Exception as exc:  # noqa: BLE001
-        raise SessionError("破幕记录接口返回异常（HTTP %s）" % r.status_code) from exc
-    if j.get("code") != 0:
-        raise SessionError("破幕记录读取失败，请稍后重试")
-    return j
+    for attempt in range(5):
+        params = {"page": str(page), "cursor": cursor, "t": str(int(time.time() * 1000))}
+        try:
+            r = requests.get(url, params=params, headers={"Authorization": "Bearer " + token}, timeout=30)
+        except requests.Timeout:
+            raise SessionError(f"第 {page} 页请求超时") from None
+        except requests.RequestException:
+            raise SessionError(f"第 {page} 页网络连接失败") from None
+
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        data = body if isinstance(body, dict) else {}
+        code = str(data.get("code"))
+        # Never echo response text, URLs, cursors or arbitrary server messages.
+        reason = str(data.get("desc") or data.get("message") or "").lower()
+        status = f"HTTP {r.status_code}"
+        if re.fullmatch(r"-?[0-9]{1,8}", code):
+            status += f"，服务码 {code}"
+        detail = f"第 {page} 页，{status}"
+        if r.status_code == 429 or code == "-7429" or reason == "network_busy":
+            delay = 1.5 * 2 ** attempt
+            hint = r.headers.get("Retry-After")
+            if hint:
+                try:
+                    seconds = float(hint) if hint.isdecimal() else parsedate_to_datetime(hint).timestamp() - time.time()
+                    delay = max(delay, seconds)
+                except (ValueError, TypeError, OverflowError, OSError):
+                    pass
+            if attempt == 4 or delay > 30:
+                raise SessionError(f"服务繁忙（{detail}，已重试 {attempt} 次）")
+            time.sleep(delay)
+            continue
+        if reason in ("pool_unavailable", "pool_not_open", "pool_closed"):
+            raise SessionError(f"卡池不可用（{detail}）")
+        if not 200 <= r.status_code < 300:
+            raise SessionError(f"记录服务错误（{detail}）")
+        if not re.fullmatch(r"-?[0-9]{1,8}", code):
+            raise SessionError(f"记录响应格式异常（{detail}）")
+        if code != "0":
+            raise SessionError(f"记录服务返回错误（{detail}）")
+        return data
 
 
 def fetch_pool(session: LocalSession, pool_id: str) -> list[dict]:
@@ -463,11 +499,11 @@ def fetch_pool(session: LocalSession, pool_id: str) -> list[dict]:
         js = _fetch_page(token, page, cursor)
         d = js.get("data")
         if not isinstance(d, dict) or not isinstance(d.get("log_data"), list):
-            raise SessionError("记录分页格式异常")
+            raise SessionError(f"第 {page} 页记录格式异常")
         got = d["log_data"]
         for r in got:
             if not isinstance(r, dict) or str(r.get("level")) not in ("0", "1", "2", "3", "4"):
-                raise SessionError("官方记录星级异常")
+                raise SessionError(f"第 {page} 页记录星级异常")
             rows.append({
                 "pool_id": str(pool_id),
                 "pool_type_name": str(r.get("pool_type_name") or ""),
@@ -490,14 +526,16 @@ def fetch_pool(session: LocalSession, pool_id: str) -> list[dict]:
         page += 1
         if page > 1000:
             raise SessionError("破幕记录页数异常")
-        time.sleep(0.05)
+        time.sleep(0.3)
     return rows
 
 
 def sync_all(session: LocalSession) -> dict:
     """Fetch all 5 pools. Returns {'pools': {pool_id: [rows]}, 'errors': [str]}."""
     out: dict = {"pools": {}, "errors": []}
-    for pool_id in POOL_ORDER:
+    for index, pool_id in enumerate(POOL_ORDER):
+        if index:
+            time.sleep(0.3)
         try:
             out["pools"][pool_id] = fetch_pool(session, pool_id)
         except SessionError as exc:
