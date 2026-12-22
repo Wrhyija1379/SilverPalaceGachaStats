@@ -189,9 +189,11 @@ function renderPools() {
     const tag = poolTag(st);
     const hard = st.hardPity || 0;
     const progress = st.pityStatus === 'empty' ? '暂无记录' :
+      st.currentPity == null ? '暂无法确定' :
       (st.pityStatus === 'lower_bound' ? '至少 ' : '') + fmt(st.currentPity) + ' / ' + hard + ' 抽';
     const remaining = {
       empty: '暂无可用进度',
+      order_unknown: '同秒记录顺序有变，已保留原顺序',
       invalid: '已达到硬保底但未重置，请核对记录',
       debut_limit: '已记录至少 50 抽，后续开放情况以游戏为准',
     }[st.pityStatus] || `最多再抽 ${fmt(st.remaining)} 次 · 折合 ${fmt(st.remainingCrystals)} 水晶`;
@@ -199,7 +201,7 @@ function renderPools() {
     const basisLabel = st.basis === 'up' ? '当前 UP 保底' : '当前 5★ 保底';
     const fiveRecent = (st.fiveStars || []).slice(-3).reverse();
     const fiveHtml = fiveRecent.length
-      ? fiveRecent.map((f) => `<li title="${f.first ? '记录起点至此' : '距上次 5★'} ${f.pity} 抽${f.upPity != null ? ` · UP 保底计数 ${f.upPity} 抽` : ''}"><span>${esc(f.name)}${st.hasUp && f.isUp ? ' <span class="up">UP</span>' : ''}</span><span class="when">${esc((f.date || '').slice(5, 16))} · 第 ${f.pullNo} 抽</span></li>`).join('')
+      ? fiveRecent.map((f) => `<li title="${f.pity == null ? '抽数待核对' : `${f.first ? '记录起点至此' : '距上次 5★'} ${f.pity} 抽`}${f.upPity != null ? ` · UP 保底计数 ${f.upPity} 抽` : ''}"><span>${esc(f.name)}${st.hasUp && f.isUp ? ' <span class="up">UP</span>' : ''}</span><span class="when">${esc((f.date || '').slice(5, 16))} · 第 ${f.pullNo} 抽</span></li>`).join('')
       : '<li class="muted">暂无 5★ 记录</li>';
     const foot = [];
     foot.push(`5★ <b>${st.counts['5']}</b>`);
@@ -207,7 +209,7 @@ function renderPools() {
     if (st.avg5 !== null && st.avg5 !== undefined) foot.push(`折合 <b>${st.avg5}</b> 抽/5★`);
     if (st.rate) foot.push(`综合 ${(st.rate * 100).toFixed(1)}% · 期望 <b>${st.expectedAvg}</b> 抽`);
     if (st.hasUp) foot.push(`UP <b>${st.upCount}</b> / <b>${st.upCount + st.offCount}</b>`);
-    if (st.hasUp && st.total) foot.push((st.counts['5'] ? '距上次五星 ' : '已记录未出金 ') + fmt(st.sinceAny) + ' 抽');
+    if (st.hasUp && st.total && st.sinceAny != null) foot.push((st.counts['5'] ? '距上次五星 ' : '已记录未出金 ') + fmt(st.sinceAny) + ' 抽');
     if (st.historyError) foot.push('⚠ 历史保底异常，请核对记录');
     const syncTime = state.poolSync?.[st.poolId];
     if (syncTime) foot.push('更新 ' + esc(syncTime.slice(5, 16)));
@@ -253,7 +255,7 @@ function renderFiveStars() {
           <span class="badge type">${esc(f.itemType || '')}</span>
         </div>
         <div class="meta">${esc(f.poolName)} · ${esc(f.date)}</div>
-        <div class="meta">第 <b>${f.pullNo}</b> 抽 · ${f.first ? '记录起点至此' : '距上次 5★'} ${f.pity} 抽${f.upPity != null ? ` · UP 保底 ${f.upPity} 抽${f.isUp ? '' : '（未重置）'}` : ''}</div>
+        <div class="meta">第 <b>${f.pullNo}</b> 抽 · ${f.pity == null ? '抽数待核对' : `${f.first ? '记录起点至此' : '距上次 5★'} ${f.pity} 抽`}${f.upPity != null ? ` · UP 保底 ${f.upPity} 抽${f.isUp ? '' : '（未重置）'}` : ''}</div>
       </div>
     </div>`).join('');
   $$('.five-card', el).forEach((card) => card.addEventListener('click', () => focusPool(card.dataset.pool || '')));

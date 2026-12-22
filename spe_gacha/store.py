@@ -150,7 +150,8 @@ def parse_record(raw: dict) -> dict | None:
         except ValueError:
             raise InputError("同秒位置无效") from None
     return dict(pool_id=pid, pool_name=definition["name"], item_name=name, item_type=kind,
-                level=level, rarity=rarity, is_up=int(is_up), pulled_at=parse_time(date), seen_order=order)
+                level=level, rarity=rarity, is_up=int(is_up), pulled_at=parse_time(date), seen_order=order,
+                order_unknown=int(parse_flag(raw.get("order_unknown", False))))
 
 
 def _identity(row):
@@ -180,6 +181,9 @@ class Store:
     def _init_schema(self):
         with self._lock, self._connect() as con:
             con.executescript(SCHEMA)
+            columns = {row["name"] for row in con.execute("PRAGMA table_info(pulls)")}
+            if "order_unknown" not in columns:
+                con.execute("ALTER TABLE pulls ADD COLUMN order_unknown INTEGER NOT NULL DEFAULT 0")
             con.commit()
 
     # --------------------------------------------------------------- accounts
@@ -321,9 +325,28 @@ class Store:
                 for row in batch:
                     copies = available[_identity(row)]
                     matches.append(copies.popleft() if copies else None)
+                if source == "import" and not preview:
+                    con.executemany("UPDATE pulls SET order_unknown=1 WHERE id=?",
+                                    [(old["id"],) for row, old in zip(batch, matches)
+                                     if old and row["order_unknown"] and not old["order_unknown"]])
                 extras = [r for copies in available.values() for r in copies]
                 if official and any(r["source"] == "official" for r in extras):
                     raise InputError("官方同秒记录不完整或有变动，已保留原数据")
+                if old_rows and (official or (explicit and not extras and len(batch) == len(old_rows))):
+                    # Compare occurrences in sequence, including repeated identical items.
+                    ordered = iter(_identity(row) for row in batch)
+                    if any(_identity(old) not in ordered for old in old_rows if old["source"] == "official" or (not extras and len(batch) == len(old_rows))):
+                        if extras or len(batch) != len(old_rows):
+                            raise InputError("同秒顺序有变，无法合并新增记录，已保留原数据")
+                        if not preview:
+                            # A complete official match confirms membership, not the disputed order.
+                            con.execute("UPDATE pulls SET order_unknown=1, "
+                                        "source=CASE WHEN ? THEN 'official' ELSE source END "
+                                        "WHERE account_id=? AND pool_id=? AND pulled_at=?",
+                                        (official, account_id, *key))
+                        conflicts += 1
+                        skipped += len(batch)
+                        continue
                 if (official and not extras and len(batch) == len(old_rows)
                         and all(old["source"] == "official" and _identity(old) == _identity(row)
                                 for old, row in zip(old_rows, batch))):
@@ -367,10 +390,10 @@ class Store:
                         continue
                     cur = con.execute(
                         """INSERT INTO pulls(account_id,pool_id,pool_name,item_type,item_name,level,rarity,is_up,
-                                             pulled_at,seen_order,source,imported_at)
-                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                             pulled_at,seen_order,source,imported_at,order_unknown)
+                           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                         (account_id, row["pool_id"], row["pool_name"], row["item_type"], row["item_name"],
-                         row["level"], row["rarity"], row["is_up"], row["pulled_at"], order, source, ts))
+                         row["level"], row["rarity"], row["is_up"], row["pulled_at"], order, source, ts, row["order_unknown"]))
                     inserted += 1
                     if source == "manual":
                         manual_id = int(cur.lastrowid)
@@ -431,6 +454,7 @@ class Store:
                     "pool_id": r["pool_id"], "pool_name": r["pool_name"], "item_type": r["item_type"],
                     "item_name": r["item_name"], "rarity": r["rarity"], "is_up": bool(r["is_up"]),
                     "level": r["level"], "pulled_at": r["pulled_at"], "source": r["source"], "seen_order": r["seen_order"],
+                    "order_unknown": bool(r["order_unknown"]),
                 }
                 for r in rows
             ],
@@ -446,10 +470,10 @@ class Store:
             return text
 
         w = csv.writer(out, lineterminator="\n", quoting=csv.QUOTE_ALL)
-        w.writerow(["pulled_at", "pool_id", "pool_name", "item_type", "item_name", "rarity", "is_up", "level", "source", "seen_order"])
+        w.writerow(["pulled_at", "pool_id", "pool_name", "item_type", "item_name", "rarity", "is_up", "level", "source", "seen_order", "order_unknown"])
         for r in payload["records"]:
             w.writerow([r["pulled_at"], r["pool_id"], cell(r["pool_name"]), cell(r["item_type"]), cell(r["item_name"]),
-                        r["rarity"], "1" if r["is_up"] else "0", r["level"], r["source"], r["seen_order"]])
+                        r["rarity"], "1" if r["is_up"] else "0", r["level"], r["source"], r["seen_order"], int(r["order_unknown"])])
         return out.getvalue()
 
 
